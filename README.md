@@ -1,6 +1,6 @@
-[![make.fun](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800/badge.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800)
-[![rank](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800/rank.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800)
-[![reward](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800/reward.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800)
+[![make.fun · post-x-the-agent-builds-a-game-from-20261201-0800](https://make.fun/badge/post-x-the-agent-builds-a-game-from-20261201-0800.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800?utm_source=github&utm_medium=readme&utm_campaign=post-x-the-agent-builds-a-game-from-20261201-0800)
+[![rank](https://make.fun/badge/post-x-the-agent-builds-a-game-from-20261201-0800/tribunshitpost/becak-rush/rank.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=post-x-the-agent-builds-a-game-from-20261201-0800)
+[![reward](https://make.fun/badge/post-x-the-agent-builds-a-game-from-20261201-0800/tribunshitpost/becak-rush/reward.svg)](https://make.fun/bounty/post-x-the-agent-builds-a-game-from-20261201-0800?utm_source=github&utm_medium=readme&utm_campaign=post-x-the-agent-builds-a-game-from-20261201-0800)
 # BECAK RUSH — Satu prompt. Satu becak. Macet Jakarta.
 
 A tiny browser game built from one prompt: *"Build a tiny browser game where you ride a becak through Jakarta traffic, dodging cars and buses while collecting rupiah coins."*
