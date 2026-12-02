@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>BECAK RUSH — Satu prompt. Satu becak. Macet Jakarta.</title>
+<style>
+  html,body{margin:0;padding:0;background:#1a0f1e;height:100%;overflow:hidden;
+    font-family:"DejaVu Sans",system-ui,sans-serif}
+  #wrap{position:fixed;inset:0;display:flex;align-items:center;justify-content:center}
+  canvas{display:block;max-width:100vw;max-height:100vh;background:#ff9a3d;
+    image-rendering:auto;touch-action:none}
+  #touch{position:fixed;left:0;right:0;bottom:10px;display:none;
+    justify-content:space-between;padding:0 14px;pointer-events:none;z-index:5}
+  #touch button{pointer-events:auto;width:64px;height:64px;border-radius:50%;
+    border:3px solid rgba(255,255,255,.85);background:rgba(25,20,25,.45);
+    color:#fff;font-size:26px;font-weight:bold}
+  #touch .sp{width:64px}
+  @media (pointer:coarse){#touch{display:flex}}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="960" height="540"></canvas></div>
+<div id="touch">
+  <button id="tUp" aria-label="naik">&#9650;</button>
+  <button id="tDown" aria-label="turun">&#9660;</button>
+  <span class="sp"></span>
+  <button id="tSlow" aria-label="pelan">&#9664;</button>
+  <button id="tFast" aria-label="ngebut">&#9654;</button>
+</div>
+<script>
+"use strict";
+/* BECAK RUSH — built from one prompt:
+   "Build a tiny browser game where you ride a becak through Jakarta
+    traffic, dodging cars and buses while collecting rupiah coins."
+   Single file, no assets, no network. Deterministic demo: ?demo=1 */
+
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 960, H = 540;
+
+/* ---------- seeded RNG (mulberry32) — NO unseeded Math.random in gameplay ---------- */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;
+  let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;
+  return((t^t>>>14)>>>0)/4294967296;};}
+const SEED = 1337;
+let rng = mulberry32(SEED);
+
+/* ---------- audio: tiny WebAudio synth, no files ---------- */
+let AC=null, humOsc=null, humGain=null;
+function audio(){ if(!AC){ try{ AC=new (window.AudioContext||window.webkitAudioContext)(); }catch(e){ AC=null; } }
+  if(AC && AC.state==="suspended") AC.resume(); return AC; }
+function beep(f0,f1,dur,type,vol){ const a=audio(); if(!a) return;
+  const o=a.createOscillator(), g=a.createGain(), t=a.currentTime;
+  o.type=type||"sine"; o.frequency.setValueAtTime(f0,t);
+  o.frequency.exponentialRampToValueAtTime(Math.max(1,f1),t+dur);
+  g.gain.setValueAtTime(vol||0.15,t); g.gain.exponentialRampToValueAtTime(0.001,t+dur);
+  o.connect(g); g.connect(a.destination); o.start(t); o.stop(t+dur); }
+function chime(){ beep(1320,1320,0.07,"sine",0.12); setTimeout(()=>beep(1760,1760,0.12,"sine",0.12),60); }
+function thud(){ beep(160,40,0.25,"sine",0.3); beep(90,30,0.3,"triangle",0.2); }
+function humStart(){ const a=audio(); if(!a||humOsc) return;
+  humOsc=a.createOscillator(); humGain=a.createGain();
+  humOsc.type="sawtooth"; humOsc.frequency.value=55;
+  humGain.gain.value=0.0; humOsc.connect(humGain); humGain.connect(a.destination);
+  humOsc.start(); }
+function humSet(sp){ if(humGain&&AC){ humGain.gain.setTargetAtTime(0.02+sp*0.02,AC.currentTime,0.2);
+  humOsc.frequency.setTargetAtTime(50+sp*14,AC.currentTime,0.2); } }
+
+/* ---------- game state ---------- */
+const LANES=[392,452,512];           // road lane y-centres
+const DEMO = new URLSearchParams(location.search).get("demo")==="1";
+const G = {
+  mode: DEMO ? "play" : "title",     // title | play | over
+  lane: 1, px: 230, py: LANES[1],   // player pos (px eases toward lane)
+  speed: 0, base: 260, dist: 0, coins: 0, score: 0,
+  lives: DEMO?5:3, maxLives: DEMO?5:3, inv: 0, t: 0, pedal: 0, spawnT: 0, coinT: 0, // demo starts with 5 lives
+  obs: [], picks: [], parts: [], flash: 0, shake: 0,
+  best: 0, paused: false, over: 0, target: 200
+};
+try{ G.best = parseInt(localStorage.getItem("becakrush.best")||"0",10)||0; }catch(e){ G.best=0; }
+if(DEMO) G.best=250; // demo always shows a 250 best, never a stored test-run value
+
+const OBS_KIND=[
+  {w:86,h:44,c:"#e63946",label:"MOBIL",kind:"car"},
+  {w:104,h:52,c:"#2a9d8f",label:"ANGKOT",kind:"angkot"},
+  {w:64,h:40,c:"#f4a261",label:"BAJAJ",kind:"bajaj"},
+  {w:70,h:16,c:"#3d2b1f",label:"",kind:"hole"}
+];
+
+function reset(){
+  rng = mulberry32(SEED);
+  G.mode="play"; G.lane=1; G.px=230; G.py=LANES[1];
+  G.speed=G.base; G.dist=0; G.coins=0; G.score=0; G.lives= DEMO?5:3; G.maxLives=G.lives; // demo: 5 lives so the recording survives 17s
+  G.inv=0; G.t=0; G.spawnT=0.6; G.coinT=0.4; G.obs=[]; G.picks=[];
+  G.parts=[]; G.flash=0; G.shake=0; G.paused=false; G.over=0;
+  humStart();
+}
+
+function spawnObs(){
+  const r=rng();
+  const kind = r<0.42?0 : r<0.68?1 : r<0.88?2 : 3;
+  const lane = Math.floor(rng()*3);
+  const k=OBS_KIND[kind];
+  // avoid impossible walls: never spawn in all 3 lanes at same x
+  const near=G.obs.filter(o=>o.x>W-260);
+  if(near.length>=2 && near.some(o=>o.lane===lane)) return;
+  G.obs.push({x:W+90, lane:lane, y:LANES[lane], w:k.w, h:k.h, c:k.c,
+    label:k.label, kind:k.kind, vx: kind===3?0: 30+rng()*70, hit:false});
+}
+function spawnCoin(){
+  const lane=Math.floor(rng()*3);
+  const n=2+Math.floor(rng()*3);
+  for(let i=0;i<n;i++)
+    G.picks.push({x:W+90+i*46, lane:lane, y:LANES[lane]-14, got:false, ph:rng()*6.28});
+}
+
+/* ---------- demo autopilot: pick the safest lane, chase coins ---------- */
+function autopilot(){
+  const px=G.px, look=340;
+  let danger=[0,0,0], coinScore=[0,0,0];
+  for(const o of G.obs){
+    if(o.x>px-40 && o.x<px+look){
+      const w=(px+look-o.x)/look;
+      danger[o.lane]+= (o.kind==="hole"?0.6:1)*w;
+    }
+  }
+  for(const c of G.picks){
+    if(!c.got && c.x>px && c.x<px+look) coinScore[c.lane]+= (px+look-c.x)/look;
+  }
+  let best=G.lane, bs=1e9;
+  for(let l=0;l<3;l++){
+    const s=danger[l]*10 - coinScore[l]*1.5 + (l===G.lane?0:0.4);
+    if(s<bs){bs=s;best=l;}
+  }
+  if(best!==G.lane) G.lane=best;
+}
+
+/* ---------- update: fixed step 1/60 ---------- */
+function step(dt){
+  G.t+=dt;
+  if(DEMO && G.mode==="over" && G.t-G.over>0.8){ reset(); return; } // demo: auto-ride again
+  if(G.mode!=="play"||G.paused) return;
+  if(DEMO) autopilot();
+  G.pedal+=dt*(6+G.speed/60);
+  // speed ramps up over time
+  G.speed = G.base + Math.min(260, G.t*4) + (G.nudge||0);
+  G.dist += G.speed*dt/28;                 // metres
+  G.py += (LANES[G.lane]-G.py)*Math.min(1,dt*10);
+  if(G.inv>0) G.inv-=dt;
+  if(G.flash>0) G.flash-=dt;
+  if(G.shake>0) G.shake-=dt;
+
+  G.spawnT-=dt;
+  if(G.spawnT<=0){ spawnObs(); G.spawnT=0.45+rng()*0.55 - Math.min(0.3,G.t*0.002); }
+  G.coinT-=dt;
+  if(G.coinT<=0){ spawnCoin(); G.coinT=0.9+rng()*1.0; }
+
+  const hitW=46, hitH=34;
+  for(const o of G.obs){
+    o.x -= (G.speed - o.vx)*dt;
+    if(!o.hit && G.inv<=0 &&
+       Math.abs(o.x-G.px)<(o.w/2+hitW/2)-6 && Math.abs(o.y-G.py)<(o.h/2+hitH/2)-4){
+      o.hit=true; G.lives--; G.inv=1.6; G.flash=0.35; G.shake=0.4;
+      thud(); burst(G.px,G.py,"#ff5a5a",14);
+      if(G.lives<=0){ gameOver(); }
+    }
+  }
+  G.obs=G.obs.filter(o=>o.x>-160);
+
+  for(const c of G.picks){
+    c.x -= G.speed*dt;
+    if(!c.got && Math.abs(c.x-G.px)<48 && Math.abs(c.y-G.py)<44){
+      c.got=true; G.coins++; chime(); burst(c.x,c.y,"#ffd166",8);
+    }
+  }
+  G.picks=G.picks.filter(c=>!c.got && c.x>-40);
+
+  for(const p of G.parts){ p.x+=p.vx*dt; p.y+=p.vy*dt; p.life-=dt; }
+  G.parts=G.parts.filter(p=>p.life>0);
+
+  G.score = Math.floor(G.dist) + G.coins*10;
+  humSet(G.speed/520);
+}
+function burst(x,y,col,n){ for(let i=0;i<n;i++){ const a=rng()*6.283;
+  G.parts.push({x:x,y:y,vx:Math.cos(a)*(40+rng()*120),vy:Math.sin(a)*(40+rng()*120),
+    life:0.4+rng()*0.4,col:col}); } }
+function gameOver(){
+  G.mode="over"; G.over=G.t;
+  if(G.score>G.best){ G.best=G.score;
+    try{ localStorage.setItem("becakrush.best",""+G.best); }catch(e){} }
+}
+
+/* ---------- drawing ---------- */
+function drawSkyline(){
+  // sunset sky
+  const g=ctx.createLinearGradient(0,0,0,360);
+  g.addColorStop(0,"#ff7e3d"); g.addColorStop(0.55,"#ff9a5c");
+  g.addColorStop(0.8,"#e86a92"); g.addColorStop(1,"#7a3b69");
+  ctx.fillStyle=g; ctx.fillRect(0,0,W,360);
+  // sun
+  ctx.fillStyle="#ffe08a"; ctx.beginPath(); ctx.arc(780,150,46,0,6.283); ctx.fill();
+  ctx.fillStyle="rgba(255,224,138,.35)"; ctx.beginPath(); ctx.arc(780,150,70,0,6.283); ctx.fill();
+  // clouds
+  ctx.fillStyle="rgba(255,255,255,.28)";
+  for(const cx of [120,420,660]){ ctx.beginPath();
+    ctx.ellipse(cx,90+((cx*7)%40),70,16,0,0,6.283); ctx.fill(); }
+  // skyline silhouette
+  ctx.fillStyle="#4a2350";
+  const blds=[[0,300,90,120],[95,250,70,170],[170,310,110,110],[285,230,80,190],
+    [370,290,90,130],[465,260,60,160],[530,300,120,120],[655,240,80,180],
+    [740,300,90,120],[835,270,60,150],[900,310,60,110]];
+  for(const b of blds) ctx.fillRect(b[0],b[1],b[2],420-b[1]);
+  // Monas
+  ctx.fillStyle="#3a1a40";
+  ctx.fillRect(592,150,26,210);
+  ctx.beginPath(); ctx.moveTo(592,150); ctx.lineTo(605,108); ctx.lineTo(618,150); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#ffd166"; ctx.beginPath(); ctx.arc(605,102,9,0,6.283); ctx.fill();
+  // lit windows
+  ctx.fillStyle="#ffd166";
+  for(let i=0;i<26;i++){ const wx=(i*97)%920+10, wy=250+((i*53)%90);
+    ctx.globalAlpha=0.5+((i*37)%50)/100; ctx.fillRect(wx,wy,5,7); }
+  ctx.globalAlpha=1;
+}
+
+function drawRoad(){
+  ctx.fillStyle="#2b2b33"; ctx.fillRect(0,360,W,180);
+  ctx.fillStyle="#3a3a44"; ctx.fillRect(0,360,W,8);
+  // lane dashes scroll with distance
+  ctx.fillStyle="#f5f0e6";
+  const off=(G.dist*28)%64;
+  for(const y of [421,481]) for(let x=-off;x<W;x+=64) ctx.fillRect(x,y,34,5);
+  // sidewalk
+  ctx.fillStyle="#6b4a3a"; ctx.fillRect(0,352,W,10);
+}
+
+function drawBecak(x,y,pedal){
+  ctx.save(); ctx.translate(x,y); ctx.scale(1.35,1.35); // big + readable on small screens
+  if(G.inv>0 && Math.floor(G.t*14)%2===0) ctx.globalAlpha=0.35;
+  // canopy
+  ctx.fillStyle="#c41c83";
+  ctx.beginPath(); ctx.moveTo(-34,-58); ctx.quadraticCurveTo(0,-84,36,-52);
+  ctx.lineTo(30,-40); ctx.quadraticCurveTo(0,-62,-28,-42); ctx.closePath(); ctx.fill();
+  ctx.fillStyle="#ff88c4"; ctx.fillRect(-34,-58,70,5);
+  // passenger seat + driver
+  ctx.fillStyle="#8e44ad"; ctx.fillRect(-30,-44,52,16);           // seat
+  ctx.fillStyle="#f2c184"; ctx.beginPath(); ctx.arc(-8,-58,9,0,6.283); ctx.fill(); // head
+  ctx.fillStyle="#2e86ab"; ctx.fillRect(-16,-50,18,12);           // torso
+  // pedalling legs
+  const a=Math.sin(pedal)*7, b=Math.cos(pedal)*7;
+  ctx.strokeStyle="#222"; ctx.lineWidth=5; ctx.lineCap="round";
+  ctx.beginPath(); ctx.moveTo(-6,-40); ctx.lineTo(8,-22+a); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(-6,-40); ctx.lineTo(8,-22-a); ctx.stroke();
+  // frame
+  ctx.strokeStyle="#d62828"; ctx.lineWidth=4;
+  ctx.beginPath(); ctx.moveTo(-30,-30); ctx.lineTo(14,-26); ctx.lineTo(30,-6); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(14,-26); ctx.lineTo(14,2); ctx.stroke();
+  // wheels
+  ctx.fillStyle="#1a1a1a";
+  for(const wx of [-26,26]){ ctx.beginPath(); ctx.arc(wx,4,13,0,6.283); ctx.fill();
+    ctx.fillStyle="#ddd"; ctx.beginPath(); ctx.arc(wx,4,5,0,6.283); ctx.fill(); ctx.fillStyle="#1a1a1a"; }
+  ctx.beginPath(); ctx.arc(52,4,13,0,6.283); ctx.fill();
+  ctx.fillStyle="#ddd"; ctx.beginPath(); ctx.arc(52,4,5,0,6.283); ctx.fill();
+  ctx.restore();
+}
+
+function drawObs(o){
+  ctx.save(); ctx.translate(o.x,o.y);
+  if(o.kind==="hole"){
+    ctx.fillStyle="#17121a"; ctx.beginPath(); ctx.ellipse(0,6,o.w/2,9,0,0,6.283); ctx.fill();
+    ctx.fillStyle="#000"; ctx.beginPath(); ctx.ellipse(0,4,o.w/2-8,5,0,0,6.283); ctx.fill();
+    ctx.fillStyle="#ffd166"; ctx.font="bold 11px sans-serif"; ctx.textAlign="center";
+    ctx.fillText("!",0,-8);
+    ctx.restore(); return;
+  }
+  // body
+  ctx.fillStyle=o.c; ctx.fillRect(-o.w/2,-o.h/2,o.w,o.h);
+  ctx.fillStyle="rgba(0,0,0,.25)"; ctx.fillRect(-o.w/2,o.h/2-10,o.w,10);
+  // windows
+  ctx.fillStyle="#bfe3ff";
+  if(o.kind==="car"){ ctx.fillRect(-o.w/2+10,-o.h/2+6,20,14); ctx.fillRect(6,-o.h/2+6,20,14); }
+  if(o.kind==="angkot"){ for(let i=0;i<3;i++) ctx.fillRect(-o.w/2+8+i*30,-o.h/2+6,22,16); }
+  if(o.kind==="bajaj"){ ctx.fillRect(-o.w/2+8,-o.h/2+5,18,12); }
+  // label
+  if(o.label){ ctx.fillStyle="#fff"; ctx.font="bold 11px sans-serif"; ctx.textAlign="center";
+    ctx.fillText(o.label,0,2); }
+  // wheels
+  ctx.fillStyle="#111";
+  for(const wx of [-o.w/2+14,o.w/2-14]){ ctx.beginPath(); ctx.arc(wx,o.h/2,8,0,6.283); ctx.fill(); }
+  ctx.restore();
+}
+
+function drawCoin(c){
+  const bob=Math.sin(G.t*5+c.ph)*3;
+  ctx.save(); ctx.translate(c.x,c.y+bob);
+  ctx.fillStyle="#ffd166"; ctx.beginPath(); ctx.arc(0,0,16,0,6.283); ctx.fill();
+  ctx.fillStyle="#f4a900"; ctx.beginPath(); ctx.arc(0,0,11,0,6.283); ctx.fill();
+  ctx.fillStyle="#7a5200"; ctx.font="bold 12px sans-serif"; ctx.textAlign="center";
+  ctx.fillText("Rp",0,3.5); ctx.restore();
+}
+
+function drawHUD(){
+  ctx.fillStyle="rgba(25,20,25,.55)"; ctx.fillRect(0,0,W,44);
+  ctx.fillStyle="#fff"; ctx.font="bold 22px sans-serif"; ctx.textAlign="left";
+  ctx.fillText("SKOR "+G.score, 16, 30);
+  ctx.font="bold 16px sans-serif";
+  ctx.fillText("Rp "+(G.coins*10)+"  •  "+Math.floor(G.dist)+" m", 190, 29);
+  ctx.textAlign="right";
+  ctx.fillText("TERBAIK "+G.best, W-16, 29);
+  ctx.textAlign="center";
+  ctx.fillStyle = G.score>=G.target ? "#7CFC00" : "#ffd166";
+  ctx.font="bold 17px sans-serif";
+  ctx.fillText((G.score>=G.target?"✓ TARGET ":"TARGET ")+G.target, W/2, 29);
+  // hearts
+  for(let i=0;i<G.maxLives;i++){
+    ctx.font="22px sans-serif"; ctx.textAlign="center";
+    ctx.fillText(i<G.lives?"❤":"♡", W-260+i*30, 30); // clear of TERBAIK even with 5 demo lives
+  }
+  if(G.paused){ ctx.fillStyle="rgba(0,0,0,.5)"; ctx.fillRect(0,0,W,H);
+    ctx.fillStyle="#fff"; ctx.font="bold 44px sans-serif"; ctx.textAlign="center";
+    ctx.fillText("JEDA — tekan P", W/2, H/2); }
+}
+
+function drawTitle(){
+  ctx.fillStyle="rgba(20,8,20,.45)"; ctx.fillRect(0,0,W,H);
+  ctx.textAlign="center";
+  ctx.fillStyle="#ffd166"; ctx.font="bold 84px sans-serif";
+  ctx.fillText("BECAK RUSH", W/2, 190);
+  ctx.fillStyle="#fff"; ctx.font="bold 26px sans-serif";
+  ctx.fillText("Satu prompt. Satu becak. Macet Jakarta.", W/2, 235);
+  ctx.font="20px sans-serif"; ctx.fillStyle="#ff88c4";
+  ctx.fillText("Hindari mobil • angkot • bajaj • lubang — kumpulkan koin Rp", W/2, 272);
+  ctx.fillStyle="#ffd166";
+  ctx.fillText("Target: 200 poin — siapa cepat dia dapat!", W/2, 308);
+  const blink=Math.floor(G.t*2)%2===0;
+  if(blink){ ctx.fillStyle="#fff"; ctx.font="bold 24px sans-serif";
+    ctx.fillText("Tekan SPASI untuk ngebut  •  ↑ ↓ pindah jalur", W/2, 340); }
+  ctx.fillStyle="#fff"; ctx.font="18px sans-serif";
+  ctx.fillText("Skor terbaik: "+G.best, W/2, 380);
+  ctx.font="15px sans-serif"; ctx.fillStyle="rgba(255,255,255,.75)";
+  ctx.fillText("P = jeda   •   R = ulangi   •   sentuh tombol di layar HP", W/2, 415);
+}
+
+function drawOver(){
+  ctx.fillStyle="rgba(20,8,20,.6)"; ctx.fillRect(0,0,W,H);
+  ctx.textAlign="center";
+  ctx.fillStyle="#ff5a5a"; ctx.font="bold 64px sans-serif";
+  ctx.fillText("MACET TOTAL!", W/2, 190);
+  ctx.fillStyle="#fff"; ctx.font="bold 30px sans-serif";
+  ctx.fillText("Skor: "+G.score+"   •   Jarak: "+Math.floor(G.dist)+" m   •   Koin: "+G.coins, W/2, 250);
+  ctx.font="22px sans-serif"; ctx.fillStyle="#ffd166";
+  ctx.fillText(G.score>=G.best && G.score>0 ? "REKOR BARU! 🏆" : "Terbaik: "+G.best, W/2, 295);
+  const blink=Math.floor(G.t*2)%2===0;
+  if(blink){ ctx.fillStyle="#fff"; ctx.font="bold 24px sans-serif";
+    ctx.fillText("Tekan R / ketuk layar untuk naik becak lagi", W/2, 350); }
+}
+
+function draw(){
+  ctx.save();
+  if(G.shake>0) ctx.translate((rng()-0.5)*G.shake*30,(rng()-0.5)*G.shake*30);
+  drawSkyline(); drawRoad();
+  for(const c of G.picks) drawCoin(c);
+  for(const o of G.obs) drawObs(o);
+  if(G.mode!=="title") drawBecak(G.px,G.py,G.pedal);
+  for(const p of G.parts){ ctx.globalAlpha=Math.max(0,p.life*2);
+    ctx.fillStyle=p.col; ctx.fillRect(p.x-3,p.y-3,6,6); }
+  ctx.globalAlpha=1;
+  ctx.restore();
+  if(G.flash>0){ ctx.fillStyle="rgba(255,60,60,"+(G.flash*1.4)+")"; ctx.fillRect(0,0,W,H); }
+  if(G.mode==="play"||G.mode==="over") drawHUD();
+  if(G.mode==="title") drawTitle();
+  if(G.mode==="over") drawOver();
+}
+
+/* ---------- main loop: fixed-step sim ---------- */
+let last=0, acc=0;
+function frame(ts){
+  requestAnimationFrame(frame);
+  if(!last) last=ts;
+  let dt=(ts-last)/1000; last=ts;
+  if(dt>0.25) dt=0.25;
+  acc+=dt;
+  const STEP=1/60; let n=0;
+  while(acc>=STEP && n<5){ step(STEP); acc-=STEP; n++; }
+  G.t+=0; // t advances inside step()
+  draw();
+}
+requestAnimationFrame(frame);
+
+/* ---------- input ---------- */
+function laneUp(){ if(G.mode==="play"){ G.lane=Math.max(0,G.lane-1); } }
+function laneDown(){ if(G.mode==="play"){ G.lane=Math.min(2,G.lane+1); } }
+window.addEventListener("keydown",e=>{
+  audio(); humStart();
+  if(e.code==="Space"||e.code==="Enter"){
+    if(G.mode==="title") reset();
+    else if(G.mode==="over") reset();
+    e.preventDefault();
+  }
+  else if(e.code==="ArrowUp"||e.code==="KeyW") laneUp();
+  else if(e.code==="ArrowDown"||e.code==="KeyS") laneDown();
+  else if(e.code==="ArrowLeft"||e.code==="KeyA") G.nudge=-60;
+  else if(e.code==="ArrowRight"||e.code==="KeyD") G.nudge=60;
+  else if(e.code==="KeyP" && G.mode==="play"){ G.paused=!G.paused; }
+  else if(e.code==="KeyR" && G.mode==="over") reset();
+});
+window.addEventListener("keyup",e=>{
+  if(e.code==="ArrowLeft"||e.code==="KeyA"||e.code==="ArrowRight"||e.code==="KeyD") G.nudge=0;
+});
+cv.addEventListener("pointerdown",()=>{ audio(); humStart();
+  if(G.mode==="title"||G.mode==="over") reset(); });
+function bind(id,fn){ const el=document.getElementById(id);
+  el.addEventListener("pointerdown",e=>{e.preventDefault();audio();humStart();fn();}); }
+bind("tUp",laneUp); bind("tDown",laneDown);
+bind("tSlow",()=>{G.nudge=-60; setTimeout(()=>G.nudge=0,300);});
+bind("tFast",()=>{G.nudge=60; setTimeout(()=>G.nudge=0,300);});
+</script>
+</body>
+</html>
